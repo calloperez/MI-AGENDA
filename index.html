@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
+<title>Agenda Médica</title>
+<link rel="manifest" href="./manifest.json" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="Agenda" />
+<meta name="theme-color" content="#0A84FF" />
+<link rel="apple-touch-icon" href="./icons/icon-192.png" />
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  html, body { background:#f2f2f7; -webkit-tap-highlight-color: transparent; overscroll-behavior-y: none; }
+  input, select, textarea { -webkit-appearance: none; }
+  @keyframes slideUp { from { transform: translateY(100%); } to { transform: translateY(0); } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ---------- Theme ----------
+const LIGHT = { bg:"#f2f2f7", card:"#ffffff", text:"#1c1c1e", muted:"#8e8e93", border:"#e5e5ea", border2:"#f2f2f7", placeholder:"#c7c7cc", inputBg:"#f9f9fb" };
+const DARK  = { bg:"#000000", card:"#1c1c1e", text:"#f5f5f5", muted:"#98989d", border:"#38383a", border2:"#2c2c2e", placeholder:"#636366", inputBg:"#2c2c2e" };
+const ACCENT = { blue:"#0A84FF", green:"#30D158", orange:"#FF9F0A", red:"#FF453A", purple:"#BF5AF2" };
+
+const DEFAULT_COMPANIES = ["CEMEBA","Boca Juniors","Sanitas Life","Swiss Medical","UTA Consultorios Lanús","Centro Quirúrgico Ramos Mejía"];
+const EXPENSE_CATEGORIES = [
+  { key:"combustible", label:"Combustible", emoji:"⛽" },
+  { key:"peajes", label:"Peajes", emoji:"🛣️" },
+  { key:"estacionamiento", label:"Estacionamiento", emoji:"🅿️" },
+  { key:"comida", label:"Comida", emoji:"🍽️" },
+  { key:"compras", label:"Compras", emoji:"🛍️" },
+  { key:"otros", label:"Otros", emoji:"➕" },
+];
+const MONTHS = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+const WEEKDAYS = ["L","M","X","J","V","S","D"];
+
+const emptyDay = () => ({
+  agenda: { place:"", start:"", end:"", company:"", notes:"" },
+  production: { patients:0, echo:0, doppler:0, interconsults:0, others:0 },
+  expenses: [], billed: false,
+});
+const dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+const fmtMoney = (n) => new Intl.NumberFormat("es-AR", { style:"currency", currency:"ARS", maximumFractionDigits:0 }).format(n||0);
+const hoursBetween = (start,end) => {
+  if (!start || !end) return 0;
+  const [sh,sm] = start.split(":").map(Number);
+  const [eh,em] = end.split(":").map(Number);
+  let diff = (eh*60+em)-(sh*60+sm);
+  if (diff<0) diff += 24*60;
+  return diff/60;
+};
+
+// ---------- local storage helpers ----------
+const load = (key, fallback) => { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; } };
+const save = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch(e) { console.error(e); } };
+
+function Dot({color}) { return <span className="inline-block w-1.5 h-1.5 rounded-full" style={{backgroundColor:color}} />; }
+
+function Stepper({label, value, onChange, color, C}) {
+  return (
+    <div className="flex items-center justify-between py-2.5">
+      <span className="text-[15px]" style={{color:C.text}}>{label}</span>
+      <div className="flex items-center gap-3">
+        <button onClick={() => onChange(Math.max(0, value-1))} className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-60" style={{backgroundColor:C.inputBg, color:C.muted, fontSize:18}}>−</button>
+        <span className="w-7 text-center text-[17px] font-semibold tabular-nums" style={{color}}>{value}</span>
+        <button onClick={() => onChange(value+1)} className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-70 text-white" style={{backgroundColor:color, fontSize:18}}>+</button>
+      </div>
+    </div>
+  );
+}
+
+function SectionCard({emoji, title, color, C, children}) {
+  return (
+    <div className="rounded-2xl mb-3 overflow-hidden shadow-sm" style={{backgroundColor:C.card}}>
+      <div className="flex items-center gap-2 px-4 pt-3.5 pb-1">
+        <span style={{fontSize:14}}>{emoji}</span>
+        <span className="text-[12px] font-semibold uppercase tracking-wide" style={{color}}>{title}</span>
+      </div>
+      <div className="px-4 pb-3">{children}</div>
+    </div>
+  );
+}
+
+function Field({label, C, children}) {
+  return (
+    <div className="flex items-center justify-between py-2.5 border-b last:border-0" style={{borderColor:C.border2}}>
+      <span className="text-[15px] shrink-0 mr-3" style={{color:C.text}}>{label}</span>
+      <div className="flex-1 flex justify-end">{children}</div>
+    </div>
+  );
+}
+
+function DaySheet({date, initialData, companies, rates, C, onClose, onSave}) {
+  const [data, setData] = useState(initialData);
+  const saveTimer = useRef(null);
+  useEffect(() => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => onSave(data), 350);
+    return () => clearTimeout(saveTimer.current);
+  }, [data]);
+
+  const update = (path, value) => setData(prev => {
+    const next = {...prev};
+    if (path[0]==="agenda") next.agenda = {...prev.agenda, [path[1]]: value};
+    else if (path[0]==="production") next.production = {...prev.production, [path[1]]: value};
+    else next[path[0]] = value;
+    return next;
+  });
+  const addExpense = (catKey) => setData(p => ({...p, expenses:[...p.expenses, {id:Date.now(), category:catKey, amount:"", comment:""}]}));
+  const updateExpense = (id, field, value) => setData(p => ({...p, expenses: p.expenses.map(e => e.id===id ? {...e,[field]:value} : e)}));
+  const removeExpense = (id) => setData(p => ({...p, expenses: p.expenses.filter(e => e.id!==id)}));
+
+  const totalGastos = data.expenses.reduce((s,e) => s + (parseFloat(e.amount)||0), 0);
+  const horas = hoursBetween(data.agenda.start, data.agenda.end);
+  const rate = rates[data.agenda.company] || {};
+  const montoFacturado = (rate.patients||0)*data.production.patients + (rate.echo||0)*data.production.echo + (rate.doppler||0)*data.production.doppler + (rate.interconsults||0)*data.production.interconsults + (rate.others||0)*data.production.others;
+  const hasRates = data.agenda.company && Object.keys(rate).length>0;
+  const dayLabel = date.toLocaleDateString("es-AR", {weekday:"long", day:"numeric", month:"long"});
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col" style={{backgroundColor:C.bg, animation:"slideUp 0.25s ease-out"}}>
+      <div className="sticky top-0 z-10 px-4 pt-3 pb-2 flex items-center justify-between border-b" style={{backgroundColor:C.bg+"f2", borderColor:C.border}}>
+        <button onClick={onClose} className="text-[17px] font-medium px-1" style={{color:ACCENT.blue}}>Atrás</button>
+        <span className="text-[15px] font-semibold capitalize" style={{color:C.text}}>{dayLabel}</span>
+        <button onClick={onClose} className="text-[17px] font-semibold px-1" style={{color:ACCENT.blue}}>Listo</button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-3 pt-3 pb-10">
+        <SectionCard emoji="📍" title="Agenda" color={ACCENT.blue} C={C}>
+          <Field label="Lugar" C={C}>
+            <input value={data.agenda.place} onChange={e=>update(["agenda","place"],e.target.value)} placeholder="Hospital / consultorio" className="text-[15px] text-right outline-none w-44 bg-transparent" style={{color:C.text}} />
+          </Field>
+          <Field label="Horario" C={C}>
+            <div className="flex items-center gap-1.5">
+              <input type="time" value={data.agenda.start} onChange={e=>update(["agenda","start"],e.target.value)} className="text-[15px] outline-none bg-transparent" style={{color:C.text}} />
+              <span style={{color:C.placeholder}}>–</span>
+              <input type="time" value={data.agenda.end} onChange={e=>update(["agenda","end"],e.target.value)} className="text-[15px] outline-none bg-transparent" style={{color:C.text}} />
+            </div>
+          </Field>
+          <Field label="Empresa" C={C}>
+            <select value={data.agenda.company} onChange={e=>update(["agenda","company"],e.target.value)} className="text-[15px] text-right outline-none bg-transparent w-44" style={{color:C.text}}>
+              <option value="">Seleccionar</option>
+              {companies.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </Field>
+          <textarea value={data.agenda.notes} onChange={e=>update(["agenda","notes"],e.target.value)} placeholder="Observaciones..." rows={2} className="w-full text-[14px] outline-none mt-2 resize-none bg-transparent" style={{color:C.text}} />
+          {horas>0 && <div className="text-[12px] mt-1" style={{color:C.muted}}>{horas.toFixed(1)} h trabajadas</div>}
+        </SectionCard>
+
+        <SectionCard emoji="🩺" title="Producción" color={ACCENT.green} C={C}>
+          <Stepper label="Pacientes" value={data.production.patients} onChange={v=>update(["production","patients"],v)} color={ACCENT.green} C={C} />
+          <Stepper label="Ecocardiogramas" value={data.production.echo} onChange={v=>update(["production","echo"],v)} color={ACCENT.green} C={C} />
+          <Stepper label="Doppler vasculares" value={data.production.doppler} onChange={v=>update(["production","doppler"],v)} color={ACCENT.green} C={C} />
+          <Stepper label="Interconsultas" value={data.production.interconsults} onChange={v=>update(["production","interconsults"],v)} color={ACCENT.green} C={C} />
+          <Stepper label="Otros estudios" value={data.production.others} onChange={v=>update(["production","others"],v)} color={ACCENT.green} C={C} />
+        </SectionCard>
+
+        <SectionCard emoji="💵" title="Gastos del día" color={ACCENT.orange} C={C}>
+          <div className="flex gap-2 flex-wrap mb-2">
+            {EXPENSE_CATEGORIES.map(c => (
+              <button key={c.key} onClick={()=>addExpense(c.key)} className="flex items-center gap-1 text-[13px] font-medium px-2.5 py-1.5 rounded-full active:opacity-70" style={{backgroundColor:ACCENT.orange+"22", color:ACCENT.orange}}>
+                <span>{c.emoji}</span> {c.label}
+              </button>
+            ))}
+          </div>
+          {data.expenses.map(e => {
+            const cat = EXPENSE_CATEGORIES.find(c=>c.key===e.category);
+            return (
+              <div key={e.id} className="flex items-center gap-2 py-2 border-t" style={{borderColor:C.border2}}>
+                <span className="text-[13px] w-24 shrink-0" style={{color:C.muted}}>{cat?.label}</span>
+                <span className="text-[15px]" style={{color:C.muted}}>$</span>
+                <input type="number" inputMode="decimal" value={e.amount} onChange={ev=>updateExpense(e.id,"amount",ev.target.value)} placeholder="0" className="text-[15px] outline-none w-16 bg-transparent" style={{color:C.text}} />
+                <input value={e.comment} onChange={ev=>updateExpense(e.id,"comment",ev.target.value)} placeholder="comentario" className="text-[13px] outline-none flex-1 bg-transparent" style={{color:C.muted}} />
+                <button onClick={()=>removeExpense(e.id)} className="p-1" style={{color:ACCENT.red}}>✕</button>
+              </div>
+            );
+          })}
+          {data.expenses.length>0 && (
+            <div className="flex justify-between pt-2 border-t mt-1" style={{borderColor:C.border2}}>
+              <span className="text-[13px] font-semibold" style={{color:C.text}}>Total</span>
+              <span className="text-[13px] font-semibold" style={{color:ACCENT.orange}}>{fmtMoney(totalGastos)}</span>
+            </div>
+          )}
+        </SectionCard>
+
+        <SectionCard emoji="🏢" title="Facturación" color={ACCENT.purple} C={C}>
+          {data.agenda.company ? (
+            <>
+              <div className="flex items-center justify-between py-1">
+                <span className="text-[15px] font-medium" style={{color:C.text}}>{data.agenda.company}</span>
+                {hasRates && <span className="text-[15px] font-semibold" style={{color:ACCENT.purple}}>{fmtMoney(montoFacturado)}</span>}
+              </div>
+              <div className="text-[12px] mb-2" style={{color:C.muted}}>
+                {data.production.patients} pac · {data.production.echo} eco · {data.production.doppler} doppler · {data.production.interconsults} interc. · {data.production.others} otros
+              </div>
+              {!hasRates && <div className="text-[12px]" style={{color:C.placeholder}}>Configurá tarifas en Ajustes para ver el monto automáticamente.</div>}
+              <button onClick={()=>update(["billed"],!data.billed)} className="mt-2 w-full flex items-center justify-center gap-1.5 py-2 rounded-xl text-[14px] font-semibold" style={{backgroundColor:data.billed?ACCENT.green+"22":ACCENT.red+"22", color:data.billed?ACCENT.green:ACCENT.red}}>
+                {data.billed ? "✓ Facturado / cobrado" : "Marcar como facturado"}
+              </button>
+            </>
+          ) : <div className="text-[13px] py-1" style={{color:C.placeholder}}>Elegí una empresa en Agenda para asociar la facturación.</div>}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}
+
+function SettingsSheet({companies, rates, C, onClose, onSaveCompanies, onSaveRates}) {
+  const [localCompanies, setLocalCompanies] = useState(companies);
+  const [localRates, setLocalRates] = useState(rates);
+  const [newCompany, setNewCompany] = useState("");
+  const addCompany = () => { if(!newCompany.trim()) return; const next=[...localCompanies,newCompany.trim()]; setLocalCompanies(next); onSaveCompanies(next); setNewCompany(""); };
+  const removeCompany = (c) => { const next=localCompanies.filter(x=>x!==c); setLocalCompanies(next); onSaveCompanies(next); };
+  const updateRate = (company, field, value) => { const next={...localRates,[company]:{...localRates[company],[field]:parseFloat(value)||0}}; setLocalRates(next); onSaveRates(next); };
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col" style={{backgroundColor:C.bg, animation:"slideUp 0.25s ease-out"}}>
+      <div className="sticky top-0 px-4 pt-3 pb-2 flex items-center justify-between border-b" style={{backgroundColor:C.bg+"f2", borderColor:C.border}}>
+        <div className="w-12" />
+        <span className="text-[15px] font-semibold" style={{color:C.text}}>Ajustes</span>
+        <button onClick={onClose} className="text-[17px] font-semibold" style={{color:ACCENT.blue}}>Listo</button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-3 pt-3 pb-10">
+        <SectionCard emoji="🏢" title="Empresas" color={ACCENT.purple} C={C}>
+          {localCompanies.map(c => (
+            <div key={c} className="flex items-center justify-between py-2 border-b last:border-0" style={{borderColor:C.border2}}>
+              <span className="text-[15px]" style={{color:C.text}}>{c}</span>
+              <button onClick={()=>removeCompany(c)} style={{color:ACCENT.red}}>✕</button>
+            </div>
+          ))}
+          <div className="flex items-center gap-2 pt-2">
+            <input value={newCompany} onChange={e=>setNewCompany(e.target.value)} placeholder="Nueva empresa" className="flex-1 text-[15px] outline-none border-b py-1 bg-transparent" style={{color:C.text, borderColor:C.border}} />
+            <button onClick={addCompany} className="font-medium text-[14px]" style={{color:ACCENT.blue}}>Agregar</button>
+          </div>
+        </SectionCard>
+        <SectionCard emoji="💲" title="Tarifas por estudio (opcional)" color={ACCENT.orange} C={C}>
+          <p className="text-[12px] mb-2" style={{color:C.muted}}>Si las completás, la facturación se calcula sola. Si las dejás vacías, solo se muestran los totales de producción.</p>
+          {localCompanies.map(c => (
+            <div key={c} className="py-2 border-b last:border-0" style={{borderColor:C.border2}}>
+              <div className="text-[14px] font-medium mb-1.5" style={{color:C.text}}>{c}</div>
+              <div className="grid grid-cols-2 gap-2">
+                {[["patients","Paciente"],["echo","Eco"],["doppler","Doppler"],["interconsults","Interc."],["others","Otro"]].map(([k,label]) => (
+                  <div key={k} className="flex items-center justify-between rounded-lg px-2 py-1.5" style={{backgroundColor:C.inputBg}}>
+                    <span className="text-[12px]" style={{color:C.muted}}>{label}</span>
+                    <input type="number" inputMode="decimal" value={localRates[c]?.[k] ?? ""} onChange={e=>updateRate(c,k,e.target.value)} placeholder="$0" className="text-[13px] text-right outline-none w-16 bg-transparent" style={{color:C.text}} />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}
+
+function SummarySheet({month, monthData, companies, rates, C, onClose}) {
+  const perCompany = {};
+  companies.forEach(c => perCompany[c] = {patients:0,echo:0,doppler:0,interconsults:0,others:0,billed:0,days:0});
+  let totalGastos=0, totalHoras=0, totalGuardias=0, totalPatients=0, totalEcho=0, totalDoppler=0;
+  Object.values(monthData).forEach(d => {
+    if (d.agenda.place || d.agenda.company) totalGuardias += 1;
+    totalHoras += hoursBetween(d.agenda.start, d.agenda.end);
+    (d.expenses||[]).forEach(e => totalGastos += parseFloat(e.amount)||0);
+    totalPatients += d.production.patients||0; totalEcho += d.production.echo||0; totalDoppler += d.production.doppler||0;
+    if (d.agenda.company && perCompany[d.agenda.company]) {
+      const p = perCompany[d.agenda.company];
+      p.patients += d.production.patients||0; p.echo += d.production.echo||0; p.doppler += d.production.doppler||0;
+      p.interconsults += d.production.interconsults||0; p.others += d.production.others||0; p.days += 1;
+      const r = rates[d.agenda.company]||{};
+      p.billed += (r.patients||0)*(d.production.patients||0) + (r.echo||0)*(d.production.echo||0) + (r.doppler||0)*(d.production.doppler||0) + (r.interconsults||0)*(d.production.interconsults||0) + (r.others||0)*(d.production.others||0);
+    }
+  });
+  const totalFacturado = Object.values(perCompany).reduce((s,p)=>s+p.billed,0);
+  const balance = totalFacturado - totalGastos;
+  const activeCompanies = companies.filter(c => perCompany[c].days>0);
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col" style={{backgroundColor:C.bg, animation:"slideUp 0.25s ease-out"}}>
+      <div className="sticky top-0 px-4 pt-3 pb-2 flex items-center justify-between border-b" style={{backgroundColor:C.bg+"f2", borderColor:C.border}}>
+        <div className="w-12" />
+        <span className="text-[15px] font-semibold capitalize" style={{color:C.text}}>{MONTHS[month.getMonth()]} {month.getFullYear()}</span>
+        <button onClick={onClose} className="text-[17px] font-semibold" style={{color:ACCENT.blue}}>Listo</button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-3 pt-3 pb-10">
+        <div className="grid grid-cols-2 gap-2.5 mb-3">
+          {[["Total facturado", fmtMoney(totalFacturado), ACCENT.purple], ["Total gastos", fmtMoney(totalGastos), ACCENT.orange],
+            ["Balance", fmtMoney(balance), balance>=0?ACCENT.green:ACCENT.red], ["Horas trabajadas", `${totalHoras.toFixed(0)} h`, ACCENT.blue]
+          ].map(([label,val,color]) => (
+            <div key={label} className="rounded-2xl p-3.5 shadow-sm" style={{backgroundColor:C.card}}>
+              <div className="text-[11px] uppercase font-semibold" style={{color:C.muted}}>{label}</div>
+              <div className="text-[20px] font-bold mt-0.5" style={{color}}>{val}</div>
+            </div>
+          ))}
+        </div>
+        <SectionCard emoji="🩺" title="Producción total" color={ACCENT.green} C={C}>
+          <Field label="Pacientes" C={C}><span className="font-semibold" style={{color:C.text}}>{totalPatients}</span></Field>
+          <Field label="Ecocardiogramas" C={C}><span className="font-semibold" style={{color:C.text}}>{totalEcho}</span></Field>
+          <Field label="Doppler vasculares" C={C}><span className="font-semibold" style={{color:C.text}}>{totalDoppler}</span></Field>
+          <Field label="Guardias / días trabajados" C={C}><span className="font-semibold" style={{color:C.text}}>{totalGuardias}</span></Field>
+        </SectionCard>
+        <SectionCard emoji="🏢" title="Por empresa" color={ACCENT.purple} C={C}>
+          {activeCompanies.length===0 && <div className="text-[13px] py-1" style={{color:C.placeholder}}>Sin datos este mes.</div>}
+          {activeCompanies.map(c => {
+            const p = perCompany[c];
+            return (
+              <div key={c} className="py-2.5 border-b last:border-0" style={{borderColor:C.border2}}>
+                <div className="flex justify-between items-baseline">
+                  <span className="text-[14px] font-medium" style={{color:C.text}}>{c}</span>
+                  {p.billed>0 && <span className="text-[14px] font-semibold" style={{color:ACCENT.purple}}>{fmtMoney(p.billed)}</span>}
+                </div>
+                <div className="text-[12px] mt-0.5" style={{color:C.muted}}>{p.days} días · {p.patients} pac · {p.echo} eco · {p.doppler} doppler · {p.interconsults} interc. · {p.others} otros</div>
+              </div>
+            );
+          })}
+        </SectionCard>
+      </div>
+    </div>
+  );
+}
+
+function CalendarGrid({month, monthData, C, onSelectDay}) {
+  const firstOfMonth = new Date(month.getFullYear(), month.getMonth(), 1);
+  const startOffset = (firstOfMonth.getDay()+6)%7;
+  const daysInMonth = new Date(month.getFullYear(), month.getMonth()+1, 0).getDate();
+  const today = new Date(); const todayKey = dateKey(today);
+  const cells = [];
+  for (let i=0;i<startOffset;i++) cells.push(null);
+  for (let d=1;d<=daysInMonth;d++) cells.push(new Date(month.getFullYear(), month.getMonth(), d));
+
+  return (
+    <div>
+      <div className="grid grid-cols-7 mb-1">{WEEKDAYS.map(w => <div key={w} className="text-center text-[11px] font-semibold py-1" style={{color:C.muted}}>{w}</div>)}</div>
+      <div className="grid grid-cols-7 gap-y-1">
+        {cells.map((d,i) => {
+          if (!d) return <div key={i} />;
+          const key = dateKey(d); const data = monthData[key]; const isToday = key===todayKey;
+          const hasAgenda = data && (data.agenda.place || data.agenda.company);
+          const hasProd = data && Object.values(data.production).some(v=>v>0);
+          const hasExp = data && data.expenses && data.expenses.length>0;
+          const pending = data && data.agenda.company && !data.billed;
+          return (
+            <button key={i} onClick={()=>onSelectDay(d)} className="flex flex-col items-center py-1.5 active:opacity-60">
+              <span className="w-8 h-8 flex items-center justify-center rounded-full text-[15px]" style={isToday ? {backgroundColor:ACCENT.blue, color:"white", fontWeight:600} : {color:C.text}}>{d.getDate()}</span>
+              <div className="flex gap-0.5 mt-1 h-1.5">
+                {hasAgenda && <Dot color={ACCENT.blue} />}
+                {hasProd && <Dot color={ACCENT.green} />}
+                {hasExp && <Dot color={ACCENT.orange} />}
+                {pending && <Dot color={ACCENT.red} />}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  const [month, setMonth] = useState(() => new Date());
+  const [monthData, setMonthData] = useState({});
+  const [selectedDate, setSelectedDate] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showSummary, setShowSummary] = useState(false);
+  const [companies, setCompanies] = useState(() => load("companies", DEFAULT_COMPANIES));
+  const [rates, setRates] = useState(() => load("rates", {}));
+  const [theme, setTheme] = useState(() => load("theme", "light"));
+  const C = theme==="dark" ? DARK : LIGHT;
+
+  useEffect(() => {
+    const prefix = `day:${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,"0")}`;
+    const map = {};
+    for (let i=0;i<localStorage.length;i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(prefix)) map[k.replace("day:","")] = JSON.parse(localStorage.getItem(k));
+    }
+    setMonthData(map);
+  }, [month]);
+
+  const changeMonth = (delta) => setMonth(prev => new Date(prev.getFullYear(), prev.getMonth()+delta, 1));
+  const handleSaveDay = (data) => {
+    if (!selectedDate) return;
+    const key = `day:${dateKey(selectedDate)}`;
+    save(key, data);
+    setMonthData(prev => ({...prev, [dateKey(selectedDate)]: data}));
+  };
+  const handleSaveCompanies = (next) => { setCompanies(next); save("companies", next); };
+  const handleSaveRates = (next) => { setRates(next); save("rates", next); };
+  const toggleTheme = () => { const next = theme==="dark"?"light":"dark"; setTheme(next); save("theme", next); document.documentElement.style.backgroundColor = next==="dark"?DARK.bg:LIGHT.bg; };
+
+  useEffect(() => { document.documentElement.style.backgroundColor = C.bg; }, []);
+
+  return (
+    <div className="min-h-screen" style={{backgroundColor:C.bg, fontFamily:"-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"}}>
+      <div className="max-w-md mx-auto px-3 pt-4 pb-6" style={{paddingTop:"max(1rem, env(safe-area-inset-top))"}}>
+        <div className="flex items-center justify-between mb-3 px-1">
+          <button onClick={()=>setShowSettings(true)} className="p-1.5 -ml-1.5" style={{color:C.muted, fontSize:20}}>⚙️</button>
+          <div className="flex items-center gap-3">
+            <button onClick={()=>changeMonth(-1)} className="p-1.5" style={{color:ACCENT.blue, fontSize:18}}>‹</button>
+            <span className="text-[18px] font-bold capitalize w-36 text-center" style={{color:C.text}}>{MONTHS[month.getMonth()]} {month.getFullYear()}</span>
+            <button onClick={()=>changeMonth(1)} className="p-1.5" style={{color:ACCENT.blue, fontSize:18}}>›</button>
+          </div>
+          <div className="flex items-center gap-1">
+            <button onClick={toggleTheme} className="p-1.5" style={{fontSize:18}}>{theme==="dark" ? "🌙" : "☀️"}</button>
+            <button onClick={()=>setShowSummary(true)} className="p-1.5 -mr-1.5" style={{fontSize:18}}>📊</button>
+          </div>
+        </div>
+        <div className="rounded-2xl p-3 shadow-sm" style={{backgroundColor:C.card}}>
+          <CalendarGrid month={month} monthData={monthData} C={C} onSelectDay={setSelectedDate} />
+        </div>
+        <div className="flex items-center justify-center gap-4 mt-4 text-[11px]" style={{color:C.muted}}>
+          <div className="flex items-center gap-1"><Dot color={ACCENT.blue} />Agenda</div>
+          <div className="flex items-center gap-1"><Dot color={ACCENT.green} />Producción</div>
+          <div className="flex items-center gap-1"><Dot color={ACCENT.orange} />Gastos</div>
+          <div className="flex items-center gap-1"><Dot color={ACCENT.red} />Por facturar</div>
+        </div>
+        <button onClick={()=>setMonth(new Date())} className="w-full mt-5 text-[14px] font-medium" style={{color:ACCENT.blue}}>Ir a hoy</button>
+      </div>
+
+      {selectedDate && <DaySheet date={selectedDate} initialData={monthData[dateKey(selectedDate)] || emptyDay()} companies={companies} rates={rates} C={C} onClose={()=>setSelectedDate(null)} onSave={handleSaveDay} />}
+      {showSettings && <SettingsSheet companies={companies} rates={rates} C={C} onClose={()=>setShowSettings(false)} onSaveCompanies={handleSaveCompanies} onSaveRates={handleSaveRates} />}
+      {showSummary && <SummarySheet month={month} monthData={monthData} companies={companies} rates={rates} C={C} onClose={()=>setShowSummary(false)} />}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+<script>
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    });
+  }
+</script>
+</body>
+</html>
